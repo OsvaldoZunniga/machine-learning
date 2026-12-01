@@ -1,0 +1,354 @@
+---
+title: "Grupo Innova S.A. - Informe Predictivo de Machine Learning"
+subtitle: "Pronóstico del Gasto Total por Hogar mediante Regresión Supervisada"
+author: "Equipo Consultor Senior en Machine Learning"
+date: today
+lang: es
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    toc-location: left
+    number-sections: true
+    theme: cosmo
+    code-fold: true
+    code-tools: true
+    df-print: paged
+    embed-resources: true
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+## Contexto Ejecutivo
+
+Grupo Innova S.A. busca evolucionar desde una toma de decisiones basada en intuición hacia una estrategia predictiva guiada por datos. Este informe aborda el modelado del gasto acumulado por hogar (`total_sales`) a partir de su comportamiento histórico de compras y perfil demográfico, permitiendo identificar los principales motores de ingresos y seleccionar el modelo predictivo más preciso.
+
+## Configuración del Entorno
+
+```{r}
+library(tidyverse)
+library(caret)
+library(corrplot)
+library(MASS)
+library(randomForest)
+library(knitr)
+```
+
+## Fase I: Análisis Exploratorio de Datos y Preprocesamiento
+
+### Inspección Estructural y Justificación del Objetivo
+
+El conjunto de datos se carga especificando codificación UTF-8 BOM y tratando cadenas vacías como valores faltantes reales (`NA`). La inspección estructural evalúa dimensiones, tipos de datos y cardinalidad por atributo.
+
+```{r}
+raw_households_data <- read.csv(
+  "../data/households_invacom.csv",
+  fileEncoding = "UTF-8-BOM",
+  na.strings = c("", "NA"),
+  stringsAsFactors = FALSE
+)
+
+dataset_dimensions <- dim(raw_households_data)
+
+structural_summary <- data.frame(
+  Variable = names(raw_households_data),
+  TipoDato = sapply(raw_households_data, function(column) class(column)[1]),
+  Cardinalidad = sapply(raw_households_data, n_distinct),
+  row.names = NULL
+)
+
+kable(
+  structural_summary,
+  caption = paste0(
+    "Estructura del Conjunto de Datos (",
+    dataset_dimensions[1],
+    " filas, ",
+    dataset_dimensions[2],
+    " columnas)"
+  )
+)
+```
+
+La variable dependiente es `total_sales`, la cual representa el gasto monetario acumulado en dólares de cada hogar durante el periodo observado. Al ser una magnitud numérica continua, el problema se formula como una **regresión supervisada**, evaluada mediante el Error Cuadrático Medio ($RMSE$), el Error Absoluto Medio ($MAE$) y el Coeficiente de Determinación ($R^2$).
+
+### Diagnóstico y Tratamiento de Valores Faltantes
+
+Antes de transformar los datos se cuantifican los valores nulos reales por variable para fundamentar la imputación frente a la eliminación de registros.
+
+```{r}
+missing_values_summary <- data.frame(
+  Variable = names(raw_households_data),
+  CantidadNulos = sapply(raw_households_data, function(column) sum(is.na(column))),
+  PorcentajeNulos = round(colMeans(is.na(raw_households_data)) * 100, 2),
+  row.names = NULL
+) %>%
+  filter(CantidadNulos > 0)
+
+kable(missing_values_summary, caption = "Variables con Valores Faltantes")
+```
+
+Debido a que el 67.96% de los hogares no cuenta con encuesta demográfica y el 82.64% no registra canjes de cupones, eliminar filas completas (`na.omit`) descartaría la mayor parte del historial transaccional válido. Por ello, los atributos demográficos faltantes se imputan como `"Desconocido"`, `coupons_redeemed` se imputa con `0` y `top_department` con `"OTROS"`.
+
+Adicionalmente, se excluyen tres variables antes del modelado para garantizar la validez técnica y evitar fuga de datos (*data leakage*):
+
+1. `household_key`: identificador subrogado sin capacidad predictiva generalizable.
+2. `avg_basket_value`: se calcula directamente como `total_sales / num_baskets`, lo cual introduciría fuga directa del objetivo.
+3. `total_quantity`: suma cantidades físicas en unidades incompatibles entre departamentos.
+
+```{r}
+cleaned_households_data <- raw_households_data %>%
+  dplyr::select(-household_key, -avg_basket_value, -total_quantity) %>%
+  mutate(
+    age_desc = replace_na(age_desc, "Desconocido"),
+    marital_status_code = replace_na(marital_status_code, "Desconocido"),
+    income_desc = replace_na(income_desc, "Desconocido"),
+    homeowner_desc = replace_na(homeowner_desc, "Desconocido"),
+    hh_comp_desc = replace_na(hh_comp_desc, "Desconocido"),
+    household_size_desc = replace_na(household_size_desc, "Desconocido"),
+    kid_category_desc = replace_na(kid_category_desc, "Desconocido"),
+    coupons_redeemed = replace_na(coupons_redeemed, 0),
+    top_department = replace_na(top_department, "OTROS")
+  ) %>%
+  mutate(
+    across(where(is.character), as.factor)
+  )
+```
+
+### Detección y Análisis de Valores Atípicos
+
+Los predictores numéricos y la variable objetivo se auditan mediante la regla del Rango Intercuartílico ($RIC$, límites $Q_1 - 1.5 \cdot RIC$ y $Q_3 + 1.5 \cdot RIC$) y diagramas de caja.
+
+```{r}
+numeric_column_names <- cleaned_households_data %>%
+  dplyr::select(where(is.numeric)) %>%
+  names()
+
+outlier_summary <- lapply(numeric_column_names, function(column_name) {
+  values <- cleaned_households_data[[column_name]]
+  quartiles <- unname(quantile(values, probs = c(0.25, 0.75), na.rm = TRUE))
+  interquartile_range <- quartiles[2] - quartiles[1]
+  lower_bound <- quartiles[1] - 1.5 * interquartile_range
+  upper_bound <- quartiles[2] + 1.5 * interquartile_range
+  outlier_count <- sum(values < lower_bound | values > upper_bound, na.rm = TRUE)
+
+  data.frame(
+    Variable = column_name,
+    Mediana = round(median(values, na.rm = TRUE), 2),
+    RIC = round(interquartile_range, 2),
+    CantidadAtipicos = outlier_count,
+    PorcentajeAtipicos = round((outlier_count / length(values)) * 100, 2),
+    row.names = NULL
+  )
+}) %>%
+  bind_rows()
+
+kable(outlier_summary, caption = "Detección Estadística de Valores Atípicos (Regla RIC)")
+```
+
+```{r}
+cleaned_households_data %>%
+  dplyr::select(total_sales, num_baskets, distinct_products, total_retail_disc) %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "Valor") %>%
+  ggplot(aes(x = Variable, y = Valor, fill = Variable)) +
+  geom_boxplot(alpha = 0.7, outlier.colour = "#c0392b") +
+  facet_wrap(~ Variable, scales = "free") +
+  theme_minimal() +
+  theme(legend.position = "none") +
+  labs(
+    title = "Diagnóstico Visual de Valores Atípicos en Variables Numéricas Clave",
+    x = NULL,
+    y = "Valor Observado"
+  )
+```
+
+Los valores extremos superiores corresponden a hogares legítimos de alta frecuencia de compra y no a errores de captura. Eliminar estos registros sesgaría el modelo excluyendo al segmento de mayor facturación; por tanto, se conservan todas las observaciones válidas para evaluar qué algoritmo gestiona mejor las colas pesadas.
+
+### Análisis de Correlación y Multicolinealidad
+
+```{r}
+numeric_predictors <- cleaned_households_data %>%
+  dplyr::select(where(is.numeric))
+
+correlation_matrix <- cor(numeric_predictors, use = "pairwise.complete.obs")
+corrplot(
+  correlation_matrix,
+  method = "circle",
+  type = "upper",
+  tl.col = "black",
+  tl.cex = 0.8
+)
+```
+
+Se observa una fuerte correlación lineal positiva entre los indicadores de volumen de compra (`num_baskets`, `distinct_products`, `active_weeks` y `total_retail_disc`). Esta multicolinealidad justifica contrastar una regresión lineal con selección paso a paso frente a un ensamble no paramétrico de árboles.
+
+### Partición Estratificada (70% Entrenamiento / 30% Prueba)
+
+El conjunto de datos se divide en 70% entrenamiento y 30% prueba asegurando reproducibilidad mediante semilla fija y manteniendo equilibrada la distribución continua de `total_sales`.
+
+```{r}
+set.seed(42)
+
+training_indices <- createDataPartition(
+  y = cleaned_households_data$total_sales,
+  p = 0.70,
+  list = FALSE
+)
+
+training_set <- cleaned_households_data[training_indices, ]
+testing_set <- cleaned_households_data[-training_indices, ]
+```
+
+## Fase II: Modelado y Ajuste de Algoritmos
+
+Ambos algoritmos se entrenan exclusivamente sobre el 70% de entrenamiento mediante validación cruzada de 10 pliegues (*10-fold CV*). El centrado y escalado numérico se ejecuta únicamente dentro del flujo de la regresión lineal para evitar fuga de datos hacia el conjunto de prueba.
+
+```{r}
+cross_validation_controller <- trainControl(
+  method = "cv",
+  number = 10,
+  savePredictions = "final"
+)
+```
+
+### Modelo 1: Regresión Lineal Múltiple con Selección Stepwise
+
+La regresión lineal múltiple actúa como línea base paramétrica e interpretable. La selección bidireccional basada en AIC (`lmStepAIC`) depura predictores redundantes tras estandarizar las variables numéricas.
+
+```{r}
+set.seed(42)
+
+trained_linear_model <- train(
+  total_sales ~ .,
+  data = training_set,
+  method = "lmStepAIC",
+  direction = "both",
+  trace = FALSE,
+  trControl = cross_validation_controller,
+  preProcess = c("center", "scale")
+)
+```
+
+```{r}
+linear_residuals <- data.frame(Residuales = resid(trained_linear_model$finalModel))
+
+ggplot(linear_residuals, aes(y = Residuales)) +
+  geom_boxplot(fill = "#3498db", alpha = 0.6, outlier.colour = "#c0392b") +
+  theme_minimal() +
+  labs(
+    title = "Distribución de Residuales en Entrenamiento (Regresión Lineal)",
+    y = "Error Residual ($)"
+  )
+```
+
+### Modelo 2: Random Forest Regressor
+
+Random Forest construye un ensamble de árboles de regresión mediante muestreo bootstrap, capturando relaciones no lineales e interacciones complejas sin requerir supuestos de normalidad ni escalado. El hiperparámetro `mtry` se ajusta mediante validación cruzada.
+
+```{r}
+set.seed(42)
+
+random_forest_tuning_grid <- expand.grid(
+  mtry = c(2, 5, 8, 12)
+)
+
+trained_random_forest_model <- train(
+  total_sales ~ .,
+  data = training_set,
+  method = "rf",
+  trControl = cross_validation_controller,
+  tuneGrid = random_forest_tuning_grid,
+  ntree = 200,
+  importance = TRUE
+)
+```
+
+```{r}
+plot(trained_random_forest_model, main = "Ajuste de Hiperparámetros Random Forest (mtry)")
+```
+
+## Fase III: Evaluación Comparativa y Selección del Mejor Modelo
+
+### Tabla Comparativa en el Conjunto de Prueba (30%)
+
+Ambos modelos se evalúan sobre el conjunto de prueba independiente utilizando las métricas obligatorias para problemas de regresión: $RMSE$, $MAE$ y $R^2$.
+
+```{r}
+linear_test_predictions <- predict(trained_linear_model, newdata = testing_set)
+random_forest_test_predictions <- predict(trained_random_forest_model, newdata = testing_set)
+
+linear_test_metrics <- postResample(pred = linear_test_predictions, obs = testing_set$total_sales)
+random_forest_test_metrics <- postResample(pred = random_forest_test_predictions, obs = testing_set$total_sales)
+
+model_comparison_table <- data.frame(
+  Modelo = c("Regresión Lineal Múltiple (Stepwise)", "Random Forest Regressor"),
+  RMSE = c(linear_test_metrics["RMSE"], random_forest_test_metrics["RMSE"]),
+  MAE = c(linear_test_metrics["MAE"], random_forest_test_metrics["MAE"]),
+  R2 = c(linear_test_metrics["Rsquared"], random_forest_test_metrics["Rsquared"]),
+  row.names = NULL
+)
+
+kable(model_comparison_table, digits = 4, caption = "Comparativa de Desempeño en Conjunto de Prueba")
+```
+
+### Comparación Visual: Valores Reales vs. Predichos
+
+```{r}
+test_comparison_dataframe <- bind_rows(
+  data.frame(
+    Modelo = "Regresión Lineal Múltiple",
+    VentasReales = testing_set$total_sales,
+    VentasPredichas = linear_test_predictions
+  ),
+  data.frame(
+    Modelo = "Random Forest",
+    VentasReales = testing_set$total_sales,
+    VentasPredichas = random_forest_test_predictions
+  )
+)
+
+ggplot(test_comparison_dataframe, aes(x = VentasReales, y = VentasPredichas)) +
+  geom_point(alpha = 0.4, color = "#2c3e50") +
+  geom_abline(intercept = 0, slope = 1, color = "#e74c3c", linetype = "dashed", linewidth = 1) +
+  facet_wrap(~ Modelo) +
+  theme_minimal() +
+  labs(
+    title = "Ventas Reales vs. Ventas Predichas en Conjunto de Prueba",
+    x = "Ventas Reales Observadas ($)",
+    y = "Ventas Predichas ($)"
+  )
+```
+
+### Argumentación de Selección del Modelo
+
+La selección final se fundamenta en la capacidad de generalización y coherencia operativa sobre el conjunto de prueba. Mientras la regresión lineal múltiple asume linealidad aditiva y puede generar estimaciones inconsistentes o negativas en hogares de bajo consumo debido a la asimetría de los datos y la multicolinealidad, Random Forest logra reducir el Error Absoluto Medio ($MAE$) y capturar umbrales no lineales de compra, consolidándose como la alternativa más robusta para Grupo Innova S.A.
+
+## Fase IV: Presentación Ejecutiva y Recomendaciones de Negocio
+
+### Importancia de Variables (Feature Importance)
+
+```{r}
+variable_importance_scores <- varImp(trained_random_forest_model, scale = TRUE)$importance %>%
+  rownames_to_column(var = "Variable") %>%
+  arrange(desc(Overall)) %>%
+  slice_head(n = 10)
+
+ggplot(variable_importance_scores, aes(x = reorder(Variable, Overall), y = Overall)) +
+  geom_bar(stat = "identity", fill = "#2980b9") +
+  coord_flip() +
+  theme_minimal() +
+  labs(
+    title = "Top 10 Variables con Mayor Impacto en el Gasto del Hogar",
+    x = "Variable",
+    y = "Importancia Relativa"
+  )
+```
+
+### Traducción Analítica y Recomendaciones Estratégicas para Grupo Innova S.A.
+
+En términos operativos, el $MAE$ cuantifica la desviación promedio en dólares esperada al estimar el gasto acumulado de cada hogar, brindando a la dirección financiera un margen de error acotado para proyectar ingresos. El análisis de importancia de variables demuestra que el comportamiento transaccional supera ampliamente al perfil demográfico estático como motor de ventas.
+
+1. **Impulsar la Frecuencia de Visitas y Amplitud de Canasta**: Dado que la cantidad de canastas (`num_baskets`), la variedad de productos (`distinct_products`) y las semanas activas (`active_weeks`) lideran la capacidad predictiva, los programas de fidelización deben premiar la recurrencia semanal y la compra cruzada entre categorías.
+2. **Focalizar el Presupuesto Promocional en Descuentos Dirigidos**: Los descuentos minoristas (`total_retail_disc`) muestran alta incidencia sobre el gasto acumulado; las campañas de promociones deben dirigirse a hogares con alta sensibilidad promocional y potencial de crecimiento en frecuencia en lugar de aplicarse de forma masiva.
+3. **Asegurar Disponibilidad de Inventario en Departamentos Ancla**: La afinidad hacia un departamento principal (`top_department`) sostiene la continuidad de compra a lo largo de las semanas, por lo que la planificación de abastecimiento debe priorizar las categorías tractoras que retienen a los hogares de mayor gasto.
